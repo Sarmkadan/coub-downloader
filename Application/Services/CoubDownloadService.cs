@@ -59,7 +59,7 @@ public class CoubDownloadService : ICoubDownloadService
             // Save video metadata to repository
             var savedVideo = await _videoRepository.CreateAsync(video);
             return savedVideo;
-        }, coubUrl, ex => new VideoDownloadException("Failed to download video", coubUrl, ex));
+        }, coubUrl, ex => new VideoDownloadException("Failed to download video", coubUrl, ex), cancellationToken);
     }
 
     public async Task<CoubVideo> FetchMetadataAsync(string coubUrl, CancellationToken cancellationToken = default)
@@ -93,7 +93,7 @@ public class CoubDownloadService : ICoubDownloadService
             };
 
             return video;
-        }, coubUrl, ex => new MetadataExtractionException("Failed to extract video metadata", coubUrl, ex));
+        }, coubUrl, ex => new MetadataExtractionException("Failed to extract video metadata", coubUrl, ex), cancellationToken);
     }
 
     public async Task<string> ExtractVideoSourceAsync(string coubUrl, CancellationToken cancellationToken = default)
@@ -114,12 +114,21 @@ public class CoubDownloadService : ICoubDownloadService
 
             return $"https://media-source.coub.com/videos/{videoInfo.Id}/webm/high.webm";
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (HttpRequestException ex)
         {
             throw new NetworkException("HTTP request to Coub API failed", coubUrl, ex);
         }
         catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
         {
+            throw new NetworkException("Request to Coub API timed out", coubUrl, ex) { IsTimeout = true };
+        }
+        catch (OperationCanceledException ex)
+        {
+            // Cancelled without the caller's token: treat as an HttpClient timeout
             throw new NetworkException("Request to Coub API timed out", coubUrl, ex) { IsTimeout = true };
         }
         catch (Exception ex) when (ex is not CoubDownloaderException)
@@ -256,6 +265,15 @@ public class CoubDownloadService : ICoubDownloadService
                 return outputPath;
             }, "Download video file", sourceUrl, cancellationToken: cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            // Cancelled without the caller's token: treat as an HttpClient timeout
+            throw new NetworkException("Video download request timed out", sourceUrl, ex) { IsTimeout = true };
+        }
         catch (Exception ex) when (ex is not CoubDownloaderException)
         {
             throw new VideoDownloadException("Failed to download video file", sourceUrl, ex);
@@ -265,11 +283,16 @@ public class CoubDownloadService : ICoubDownloadService
     private static async Task<T> ExecuteWithErrorMappingAsync<T>(
         Func<Task<T>> operation,
         string url,
-        Func<Exception, CoubDownloaderException> createFallbackException)
+        Func<Exception, CoubDownloaderException> createFallbackException,
+        CancellationToken cancellationToken)
     {
         try
         {
             return await operation();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (HttpRequestException ex)
         {
@@ -277,6 +300,11 @@ public class CoubDownloadService : ICoubDownloadService
         }
         catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
         {
+            throw new NetworkException("Request to Coub API timed out", url, ex) { IsTimeout = true };
+        }
+        catch (OperationCanceledException ex)
+        {
+            // Cancelled without the caller's token: treat as an HttpClient timeout
             throw new NetworkException("Request to Coub API timed out", url, ex) { IsTimeout = true };
         }
         catch (Exception ex) when (ex is not CoubDownloaderException)

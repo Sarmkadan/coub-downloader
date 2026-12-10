@@ -614,4 +614,106 @@ public class CoubDownloadServiceTests
             File.Delete(partPath);
         }
     }
+
+    /// <summary>
+    /// Tests that DownloadVideoFileAsync lets OperationCanceledException propagate when the caller's token is already cancelled,
+    /// instead of wrapping it in VideoDownloadException, and does not create the output or partial file.
+    /// </summary>
+    [Fact]
+    public async Task DownloadVideoFileAsync_PreCancelledToken_ThrowsOperationCanceledException()
+    {
+        // Arrange
+        var outputPath = Path.Combine(Path.GetTempPath(), $"cancelled_{Guid.NewGuid():N}.webm");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => _sut.DownloadVideoFileAsync("http://example.com/video.webm", outputPath, cancellationToken: cts.Token));
+        File.Exists(outputPath).Should().BeFalse();
+        File.Exists(outputPath + ".part").Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Tests that FetchMetadataAsync lets OperationCanceledException propagate when the caller's token is already cancelled,
+    /// instead of wrapping it in MetadataExtractionException.
+    /// </summary>
+    [Fact]
+    public async Task FetchMetadataAsync_PreCancelledToken_ThrowsOperationCanceledException()
+    {
+        // Arrange
+        var coubUrl = "https://coub.com/view/123";
+        _mockCoubApiClient.Setup(api => api.GetVideoInfoAsync(coubUrl, It.IsAny<CancellationToken>()))
+            .Returns((string _, CancellationToken ct) => Task.FromCanceled<CoubVideoInfo?>(ct));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.FetchMetadataAsync(coubUrl, cts.Token));
+    }
+
+    /// <summary>
+    /// Tests that ExtractVideoSourceAsync lets OperationCanceledException propagate when the caller's token is already cancelled,
+    /// instead of wrapping it in MetadataExtractionException.
+    /// </summary>
+    [Fact]
+    public async Task ExtractVideoSourceAsync_PreCancelledToken_ThrowsOperationCanceledException()
+    {
+        // Arrange
+        var coubUrl = "https://coub.com/view/456";
+        _mockCoubApiClient.Setup(api => api.GetVideoInfoAsync(coubUrl, It.IsAny<CancellationToken>()))
+            .Returns((string _, CancellationToken ct) => Task.FromCanceled<CoubVideoInfo?>(ct));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.ExtractVideoSourceAsync(coubUrl, cts.Token));
+    }
+
+    /// <summary>
+    /// Tests that a simulated HttpClient timeout (TaskCanceledException wrapping a TimeoutException) during a file download
+    /// is still reported as a NetworkException once retries are exhausted.
+    /// </summary>
+    [Fact]
+    public async Task DownloadVideoFileAsync_HttpClientTimeout_ThrowsNetworkException()
+    {
+        // Arrange
+        var sourceUrl = "http://example.com/video.webm";
+        var outputPath = Path.Combine(Path.GetTempPath(), $"timeout_{Guid.NewGuid():N}.webm");
+
+        var mockHttpMessageHandler = new Mock<HttpMessageHandler>();
+        mockHttpMessageHandler.Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ThrowsAsync(new TaskCanceledException("Simulated HttpClient timeout", new TimeoutException()));
+
+        using var httpClient = new HttpClient(mockHttpMessageHandler.Object);
+        var sutWithMockedHttpClient = new CoubDownloadService(
+            httpClient,
+            _mockVideoRepository.Object,
+            _mockCoubApiClient.Object);
+
+        // Act & Assert
+        await FluentActions.Awaiting(() => sutWithMockedHttpClient.DownloadVideoFileAsync(sourceUrl, outputPath))
+            .Should().ThrowAsync<NetworkException>();
+        File.Exists(outputPath).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Tests that a timeout from the Coub API during source extraction is reported as a NetworkException marked as a timeout.
+    /// </summary>
+    [Fact]
+    public async Task ExtractVideoSourceAsync_ApiTimeout_ThrowsNetworkExceptionMarkedAsTimeout()
+    {
+        // Arrange
+        var coubUrl = "https://coub.com/view/456";
+        _mockCoubApiClient.Setup(api => api.GetVideoInfoAsync(coubUrl, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TaskCanceledException("Simulated timeout", new TimeoutException()));
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAsync<NetworkException>(() => _sut.ExtractVideoSourceAsync(coubUrl));
+        exception.IsTimeout.Should().BeTrue();
+    }
 }

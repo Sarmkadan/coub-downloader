@@ -5,6 +5,9 @@
 // =============================================================================
 
 using System.Globalization;
+using System.Net;
+using System.Xml;
+using System.Xml.Linq;
 using CoubDownloader.Domain.Enums;
 using CoubDownloader.Domain.Models;
 using CoubDownloader.Infrastructure.Middleware;
@@ -90,7 +93,7 @@ public class ExportService
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Batch Report - {batch.Name}</title>
+    <title>Batch Report - {WebUtility.HtmlEncode(batch.Name)}</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 20px; }}
         .header {{ background: #f0f0f0; padding: 10px; border-radius: 5px; }}
@@ -106,7 +109,7 @@ public class ExportService
 <body>
     <div class='header'>
         <h1>Batch Job Report</h1>
-        <p><strong>{batch.Name}</strong> (ID: {batch.Id})</p>
+        <p><strong>{WebUtility.HtmlEncode(batch.Name)}</strong> (ID: {WebUtility.HtmlEncode(batch.Id)})</p>
         <p>Created: {batch.CreatedAt:yyyy-MM-dd HH:mm:ss}</p>
     </div>
 
@@ -146,10 +149,10 @@ public class ExportService
         <tbody>
             {string.Join("", batch.Tasks.Select(t => $@"
             <tr>
-                <td>{t.Id}</td>
-                <td>{t.State}</td>
-                <td>{t.Format}</td>
-                <td>{t.Quality}</td>
+                <td>{WebUtility.HtmlEncode(t.Id)}</td>
+                <td>{WebUtility.HtmlEncode(t.State.ToString())}</td>
+                <td>{WebUtility.HtmlEncode(t.Format.ToString())}</td>
+                <td>{WebUtility.HtmlEncode(t.Quality.ToString())}</td>
                 <td>{t.CreatedAt:yyyy-MM-dd HH:mm}</td>
             </tr>"))}
         </tbody>
@@ -162,23 +165,36 @@ public class ExportService
 
     private string GenerateXmlReport(BatchJob batch)
     {
-        return $@"<?xml version='1.0' encoding='utf-8'?>
-<BatchJob>
-    <Id>{batch.Id}</Id>
-    <Name>{batch.Name}</Name>
-    <State>{batch.State}</State>
-    <CreatedAt>{batch.CreatedAt:O}</CreatedAt>
-    <TaskCount>{batch.Tasks.Count}</TaskCount>
-    <Tasks>
-        {string.Join("", batch.Tasks.Select(t => $@"
-        <Task>
-            <Id>{t.Id}</Id>
-            <State>{t.State}</State>
-            <Format>{t.Format}</Format>
-            <Quality>{t.Quality}</Quality>
-        </Task>"))}
-    </Tasks>
-</BatchJob>";
+        var document = new XDocument(
+            new XElement("BatchJob",
+                new XElement("Id", batch.Id),
+                new XElement("Name", batch.Name),
+                new XElement("State", batch.State.ToString()),
+                new XElement("CreatedAt", batch.CreatedAt.ToString("O", CultureInfo.InvariantCulture)),
+                new XElement("TaskCount", batch.Tasks.Count),
+                new XElement("Tasks",
+                    batch.Tasks.Select(t => new XElement("Task",
+                        new XElement("Id", t.Id),
+                        new XElement("State", t.State.ToString()),
+                        new XElement("Format", t.Format.ToString()),
+                        new XElement("Quality", t.Quality.ToString()))))));
+
+        return ToXmlString(document);
+    }
+
+    /// <summary>
+    /// Serializes an XDocument with an XML declaration. Text and attribute values are escaped by the writer.
+    /// </summary>
+    private static string ToXmlString(XDocument document)
+    {
+        var settings = new XmlWriterSettings { Indent = true, Encoding = new System.Text.UTF8Encoding(false) };
+        using var stream = new MemoryStream();
+        using (var writer = XmlWriter.Create(stream, settings))
+        {
+            document.Save(writer);
+        }
+
+        return settings.Encoding.GetString(stream.ToArray());
     }
 
     private static string GenerateCsvResults(List<DownloadResult> results)
@@ -204,13 +220,20 @@ public class ExportService
 
     /// <summary>
     /// Escapes a single CSV field per RFC 4180: fields containing a comma, quote, or line break
-    /// are wrapped in double quotes, and embedded quotes are doubled.
+    /// are wrapped in double quotes, and embedded quotes are doubled. A value starting with
+    /// <c>=</c>, <c>+</c>, <c>-</c> or <c>@</c> is prefixed with a single quote so spreadsheet
+    /// applications do not evaluate it as a formula.
     /// </summary>
     internal static string EscapeCsvField(string? value)
     {
         if (string.IsNullOrEmpty(value))
         {
             return string.Empty;
+        }
+
+        if (value[0] is '=' or '+' or '-' or '@')
+        {
+            value = "'" + value;
         }
 
         if (value.IndexOfAny(CsvSpecialChars) < 0)
@@ -243,18 +266,17 @@ public class ExportService
 
     private string GenerateXmlResults(List<DownloadResult> results)
     {
-        return $@"<?xml version='1.0' encoding='utf-8'?>
-<Results>
-    {string.Join("", results.Select(r => $@"
-    <Result>
-        <TaskId>{r.TaskId}</TaskId>
-        <Success>{r.Success}</Success>
-        <OutputPath>{r.OutputFilePath}</OutputPath>
-        <FileSize>{r.OutputFileSizeBytes}</FileSize>
-        <ProcessingTime>{r.ProcessingTimeMs}</ProcessingTime>
-        <ErrorMessage>{r.ErrorMessage}</ErrorMessage>
-    </Result>"))}
-</Results>";
+        var document = new XDocument(
+            new XElement("Results",
+                results.Select(r => new XElement("Result",
+                    new XElement("TaskId", r.TaskId),
+                    new XElement("Success", r.Success.ToString()),
+                    new XElement("OutputPath", r.OutputFilePath),
+                    new XElement("FileSize", r.OutputFileSizeBytes),
+                    new XElement("ProcessingTime", r.ProcessingTimeMs),
+                    new XElement("ErrorMessage", r.ErrorMessage)))));
+
+        return ToXmlString(document);
     }
 }
 

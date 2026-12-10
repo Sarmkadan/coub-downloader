@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Threading.Tasks;
+using System.Xml.Linq;
+using CoubDownloader.Domain.Enums;
 using CoubDownloader.Domain.Models;
 using CoubDownloader.Infrastructure.Middleware;
 using CoubDownloader.Infrastructure.Reporting;
@@ -197,5 +200,92 @@ public class ExportServiceTests : IDisposable
     public void EscapeCsvField_ReturnsRfc4180Value(string? input, string expected)
     {
         ExportService.EscapeCsvField(input).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("=SUM(A1)", "'=SUM(A1)")]
+    [InlineData("+1+1", "'+1+1")]
+    [InlineData("-2", "'-2")]
+    [InlineData("@cmd", "'@cmd")]
+    [InlineData("=a,b", "\"'=a,b\"")]
+    [InlineData("a=b", "a=b")]
+    public void EscapeCsvField_NeutralizesSpreadsheetFormulas(string input, string expected)
+    {
+        ExportService.EscapeCsvField(input).Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task ExportDownloadResultsAsync_Csv_FormulaTitle_IsNeutralized()
+    {
+        var csv = await ExportCsvAsync(new List<DownloadResult>
+        {
+            CreateResult(title: "=SUM(A1)")
+        });
+
+        var lines = csv.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        lines[1].Should().Be("r1,'=SUM(A1),completed,1024,500,/out/sample.mp4");
+    }
+
+    // Test cases for GenerateHtmlReport and XML export with markup-like batch names
+
+    private const string MarkupName = "<script>x</script> & co";
+
+    private static BatchJob CreateBatch(string name) => new()
+    {
+        Id = "b1",
+        Name = name,
+        OutputDirectory = "/out",
+        CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+        Tasks = new List<DownloadTask>
+        {
+            new()
+            {
+                Id = "t1",
+                VideoId = "v1",
+                Url = "https://coub.com/view/v1",
+                OutputPath = "/out/a.mp4",
+                State = ProcessingState.Completed,
+                CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+            }
+        }
+    };
+
+    [Fact]
+    public void GenerateHtmlReport_BatchNameWithMarkup_IsEncoded()
+    {
+        var html = _sut.GenerateHtmlReport(CreateBatch(MarkupName));
+
+        html.Should().NotContain("<script>");
+        html.Should().Contain(WebUtility.HtmlEncode(MarkupName));
+    }
+
+    [Fact]
+    public async Task ExportBatchReportAsync_Xml_BatchNameWithMarkup_ParsesAndRoundTrips()
+    {
+        var path = NewTempFile();
+        var ok = await _sut.ExportBatchReportAsync(CreateBatch(MarkupName), path, ExportFormat.Xml);
+        ok.Should().BeTrue();
+
+        var xml = await File.ReadAllTextAsync(path);
+        xml.Should().StartWith("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+
+        var document = XDocument.Parse(xml);
+        document.Root!.Name.LocalName.Should().Be("BatchJob");
+        document.Root.Element("Name")!.Value.Should().Be(MarkupName);
+    }
+
+    [Fact]
+    public async Task ExportDownloadResultsAsync_Xml_ErrorMessageWithMarkup_ParsesAndRoundTrips()
+    {
+        const string error = "timeout <retry> & give up";
+        var path = NewTempFile();
+        var results = new List<DownloadResult> { CreateResult(success: false) };
+        results[0].ErrorMessage = error;
+
+        var ok = await _sut.ExportDownloadResultsAsync(results, path, ExportFormat.Xml);
+        ok.Should().BeTrue();
+
+        var document = XDocument.Parse(await File.ReadAllTextAsync(path));
+        document.Root!.Element("Result")!.Element("ErrorMessage")!.Value.Should().Be(error);
     }
 }

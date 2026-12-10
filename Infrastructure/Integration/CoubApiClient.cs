@@ -53,6 +53,8 @@ public class CoubApiClient : ICoubApiClient
     private const string RateLimitKeyCoubApi = "coub_api";
     private const string RateLimitKeyCoubSearch = "coub_search";
     private static readonly TimeSpan VideoExistsCacheTtl = TimeSpan.FromHours(24);
+    // A missing result can also mean a rate-limited call or a transient HTTP failure, so it expires quickly.
+    private static readonly TimeSpan VideoMissingCacheTtl = TimeSpan.FromMinutes(1);
     private const int RateLimitMaxRequestsPerWindow = 30;
 
     /// <summary>Initializes a new instance of the <see cref="CoubApiClient"/> class</summary>
@@ -163,7 +165,7 @@ public class CoubApiClient : ICoubApiClient
         var info = await GetVideoInfoAsync(url, cancellationToken);
         var exists = info is not null;
 
-        _cache.Set(cacheKey, exists, VideoExistsCacheTtl);
+        _cache.Set(cacheKey, exists, exists ? VideoExistsCacheTtl : VideoMissingCacheTtl);
         return exists;
     }
 

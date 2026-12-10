@@ -342,6 +342,81 @@ public class CoubApiClientTests
     }
 
     /// <summary>
+    /// Tests that <see cref="CoubApiClient.VerifyVideoExistsAsync"/> caches a positive result with the 24 hour TTL.
+    /// </summary>
+    [Fact]
+    public async Task VerifyVideoExistsAsync_Ok_CachesTrueWith24HourTtl()
+    {
+        // Arrange
+        var url = "https://coub.com/view/testexists";
+        var jsonResponse = JsonSerializer.Serialize(new CoubVideoInfo { Id = "testexists", Title = "Existing Coub" });
+
+        bool outExists = false;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outExists)).Returns(false);
+        _mockCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<TimeSpan>()));
+        SetupHttpResponse(HttpStatusCode.OK, jsonResponse);
+
+        // Act
+        var result = await _sut.VerifyVideoExistsAsync(url);
+
+        // Assert
+        result.Should().BeTrue();
+        _mockCache.Verify(c => c.Set(It.IsAny<string>(), true, TimeSpan.FromHours(24)), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CoubApiClient.VerifyVideoExistsAsync"/> returns false on a server error without writing
+    /// a long-lived negative cache entry, so a transient failure does not hide an existing video for 24 hours.
+    /// </summary>
+    [Fact]
+    public async Task VerifyVideoExistsAsync_ServerError_ReturnsFalseWithoutLongNegativeCache()
+    {
+        // Arrange
+        var url = "https://coub.com/view/testexists";
+
+        bool outExists = false;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outExists)).Returns(false);
+        _mockCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<TimeSpan>()));
+        SetupHttpResponse(HttpStatusCode.InternalServerError);
+
+        // Act
+        var result = await _sut.VerifyVideoExistsAsync(url);
+
+        // Assert
+        result.Should().BeFalse();
+        _mockCache.Verify(c => c.Set(It.IsAny<string>(), false, TimeSpan.FromHours(24)), Times.Never);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CoubApiClient.VerifyVideoExistsAsync"/> returns true on a later lookup after an earlier
+    /// lookup failed, i.e. the failed result is not served from the cache.
+    /// </summary>
+    [Fact]
+    public async Task VerifyVideoExistsAsync_AfterFailedLookup_ReturnsTrueOnRetry()
+    {
+        // Arrange
+        var url = "https://coub.com/view/testexists";
+        var jsonResponse = JsonSerializer.Serialize(new CoubVideoInfo { Id = "testexists", Title = "Existing Coub" });
+
+        bool outExists = false;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outExists)).Returns(false);
+        _mockCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<TimeSpan>()));
+
+        SetupHttpResponse(HttpStatusCode.InternalServerError);
+        var firstResult = await _sut.VerifyVideoExistsAsync(url);
+
+        SetupHttpResponse(HttpStatusCode.OK, jsonResponse);
+
+        // Act
+        var secondResult = await _sut.VerifyVideoExistsAsync(url);
+
+        // Assert
+        firstResult.Should().BeFalse();
+        secondResult.Should().BeTrue();
+        _mockCache.Verify(c => c.Set(It.IsAny<string>(), true, TimeSpan.FromHours(24)), Times.Once);
+    }
+
+    /// <summary>
     /// Tests that <see cref="CoubApiClient.SearchVideosAsync"/> returns cached list of videos when available,
     /// avoiding an actual API call.
     /// </summary>

@@ -52,6 +52,11 @@ public sealed class PlaylistProcessingService : IPlaylistProcessingService
 
         try
         {
+            if (string.IsNullOrWhiteSpace(playlistUrl))
+            {
+                throw new ValidationException("Playlist URL must not be empty", nameof(playlistUrl), playlistUrl);
+            }
+
             _logger.LogInfo($"Fetching playlist: {playlistUrl}", Category);
 
             var (slug, type) = ParsePlaylistUrl(playlistUrl);
@@ -91,6 +96,14 @@ public sealed class PlaylistProcessingService : IPlaylistProcessingService
 
                 if (!response.IsSuccessStatusCode)
                 {
+                    if (page == 1)
+                    {
+                        throw new NetworkException(
+                            $"Coub API returned {(int)response.StatusCode} for playlist '{slug}'",
+                            apiUrl,
+                            (int)response.StatusCode);
+                    }
+
                     _logger.LogWarning($"API returned {(int)response.StatusCode} on page {page} — stopping fetch", Category);
                     break;
                 }
@@ -271,7 +284,8 @@ public sealed class PlaylistProcessingService : IPlaylistProcessingService
 
         try
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            // On Unix, "/path" parses as an absolute file:// URI, so the scheme must be checked explicitly.
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             {
                 return (string.Empty, string.Empty);
             }

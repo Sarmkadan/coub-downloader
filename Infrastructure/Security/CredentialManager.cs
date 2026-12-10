@@ -80,7 +80,8 @@ public class InMemoryCredentialManager : ICredentialManager
         ArgumentNullException.ThrowIfNull(apiKey);
 
         var stored = GetApiKey(service);
-        return !string.IsNullOrEmpty(stored) && stored == apiKey;
+        return !string.IsNullOrEmpty(stored)
+            && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(stored), Encoding.UTF8.GetBytes(apiKey));
     }
 }
 
@@ -92,22 +93,36 @@ public class EncryptedCredentialManager : ICredentialManager
     private readonly Dictionary<string, string> _cache = [];
     private readonly object _lockObj = new();
 
+    private static readonly byte[] KeyDerivationSalt = Encoding.UTF8.GetBytes("CoubDownloader.CredentialStore.v1");
+    private const int KeyDerivationIterations = 100_000;
+
     /// <summary>Creates a credential manager that persists encrypted keys to a file.</summary>
-    /// <param name="storePath">Path to the credential store file. Defaults to "./credentials.enc".</param>
+    /// <param name="storePath">Path to the credential store file. Defaults to "./credentials.enc". A missing file is treated as an empty store.</param>
     /// <param name="encryptionKey">
-    /// Key material for AES encryption. Padded or truncated to 32 characters.
-    /// When null or empty, a built-in fallback key is used.
+    /// Passphrase for AES encryption. Required: must not be null or empty. It is stretched to a 256-bit key
+    /// with PBKDF2-SHA256 over its UTF-8 bytes, so any length and non-ASCII characters are accepted.
+    /// The same passphrase must be supplied to read back a previously saved store.
     /// </param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="encryptionKey"/> is null or empty.</exception>
+    /// <exception cref="InvalidDataException">Thrown when the existing store file at <paramref name="storePath"/> is not valid JSON.</exception>
     public EncryptedCredentialManager(string storePath = "./credentials.enc", string? encryptionKey = null)
     {
         ArgumentNullException.ThrowIfNull(storePath);
 
-        _storePath = storePath;
+        if (string.IsNullOrEmpty(encryptionKey))
+        {
+            throw new ArgumentException("An encryption key is required.", nameof(encryptionKey));
+        }
 
-        // Use provided key or derive from machine key
-        _encryptionKey = string.IsNullOrEmpty(encryptionKey)
-            ? Encoding.UTF8.GetBytes("default-key-32-characters-long!")
-            : Encoding.UTF8.GetBytes(encryptionKey.PadRight(32).Substring(0, 32));
+        _storePath = storePath;
+        _encryptionKey = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(encryptionKey),
+            KeyDerivationSalt,
+            KeyDerivationIterations,
+            HashAlgorithmName.SHA256,
+            32);
+
+        LoadFromFile();
     }
 
     /// <inheritdoc />
@@ -167,7 +182,8 @@ public class EncryptedCredentialManager : ICredentialManager
         ArgumentNullException.ThrowIfNull(apiKey);
 
         var stored = GetApiKey(service);
-        return !string.IsNullOrEmpty(stored) && stored == apiKey;
+        return !string.IsNullOrEmpty(stored)
+            && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(stored), Encoding.UTF8.GetBytes(apiKey));
     }
 
     private string EncryptString(string plainText)
@@ -207,22 +223,46 @@ public class EncryptedCredentialManager : ICredentialManager
         using var decryptor = aes.CreateDecryptor();
         using var ms = new MemoryStream(buffer, iv.Length, buffer.Length - iv.Length);
         using var cs = new CryptoStream(ms, decryptor, CryptoStreamMode.Read);
-        using var sr = new StreamReader(cs);
+        using var plain = new MemoryStream();
+        cs.CopyTo(plain);
 
-        return sr.ReadToEnd();
+        // Strict decoding: a wrong key can still produce valid PKCS7 padding, but the result is not valid UTF-8.
+        return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+            .GetString(plain.ToArray());
+    }
+
+    private void LoadFromFile()
+    {
+        if (!File.Exists(_storePath))
+        {
+            return;
+        }
+
+        Dictionary<string, string>? stored;
+        try
+        {
+            stored = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_storePath));
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            throw new InvalidDataException($"Credential store '{_storePath}' is corrupt and cannot be read.", ex);
+        }
+
+        if (stored is null)
+        {
+            return;
+        }
+
+        foreach (var (service, encrypted) in stored)
+        {
+            _cache[service] = encrypted;
+        }
     }
 
     private void SaveToFile()
     {
-        try
-        {
-            var json = System.Text.Json.JsonSerializer.Serialize(_cache);
-            File.WriteAllText(_storePath, json);
-        }
-        catch
-        {
-            // Failed to save - continue in memory
-        }
+        var json = System.Text.Json.JsonSerializer.Serialize(_cache);
+        File.WriteAllText(_storePath, json);
     }
 }
 

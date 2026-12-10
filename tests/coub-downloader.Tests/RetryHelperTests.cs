@@ -122,4 +122,121 @@ public class RetryHelperTests
 
         Assert.Equal(1, attempts);
     }
+
+    /// <summary>
+    /// Tests that an operation that never completes is aborted with a TimeoutException near the timeout.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithTimeoutAsync_ShouldThrowTimeoutExceptionWhenOperationNeverCompletes()
+    {
+        var call = RetryHelper.ExecuteWithTimeoutAsync<int>(
+            () => new TaskCompletionSource<int>().Task,
+            TimeSpan.FromMilliseconds(50));
+
+        var finished = await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(call, finished);
+        await Assert.ThrowsAsync<TimeoutException>(() => call);
+    }
+
+    /// <summary>
+    /// Tests that an operation completing within the timeout returns its value.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithTimeoutAsync_ShouldReturnValueWhenOperationCompletesInTime()
+    {
+        var result = await RetryHelper.ExecuteWithTimeoutAsync<int>(
+            () => Task.FromResult(42),
+            TimeSpan.FromSeconds(5));
+
+        Assert.Equal(42, result);
+    }
+
+    /// <summary>
+    /// Tests that a timed-out attempt is retried and the next attempt's result is returned.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithRetryAndTimeoutAsync_ShouldRetryTimedOutAttemptAndSucceedOnNextAttempt()
+    {
+        var attempts = 0;
+
+        var call = RetryHelper.ExecuteWithRetryAndTimeoutAsync<int>(
+            _ =>
+            {
+                attempts++;
+                return attempts == 1
+                    ? new TaskCompletionSource<int>().Task
+                    : Task.FromResult(42);
+            },
+            maxRetries: 1,
+            operationTimeoutMs: 50,
+            delayMs: 0);
+
+        var finished = await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(call, finished);
+        Assert.Equal(42, await call);
+        Assert.Equal(2, attempts);
+    }
+
+    /// <summary>
+    /// Tests that the linear retry variant propagates OperationCanceledException without retrying.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithLinearRetryAsync_ShouldNotRetryOperationCanceledException()
+    {
+        var attempts = 0;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RetryHelper.ExecuteWithLinearRetryAsync<int>(() =>
+            {
+                attempts++;
+                return Task.FromException<int>(new OperationCanceledException());
+            }, maxRetries: 3, delayMs: 0));
+
+        Assert.Equal(1, attempts);
+    }
+
+    /// <summary>
+    /// Tests that the jitter retry variant propagates OperationCanceledException without retrying.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithJitterRetryAsync_ShouldNotRetryOperationCanceledException()
+    {
+        var attempts = 0;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RetryHelper.ExecuteWithJitterRetryAsync<int>(() =>
+            {
+                attempts++;
+                return Task.FromException<int>(new OperationCanceledException());
+            }, maxRetries: 3, baseDelayMs: 0));
+
+        Assert.Equal(1, attempts);
+    }
+
+    /// <summary>
+    /// Tests that cancelling the token while the backoff delay is pending aborts the retry loop.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithRetryAsync_ShouldAbortBackoffDelayWhenTokenIsCancelled()
+    {
+        using var source = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        var attempts = 0;
+
+        var call = RetryHelper.ExecuteWithRetryAsync<int>(() =>
+            {
+                attempts++;
+                return Task.FromException<int>(new InvalidOperationException("Failure"));
+            },
+            maxRetries: 3,
+            initialDelayMs: 60_000,
+            cancellationToken: source.Token);
+
+        var finished = await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(call, finished);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.Equal(1, attempts);
+    }
 }

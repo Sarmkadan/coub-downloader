@@ -10,11 +10,13 @@ namespace CoubDownloader.Infrastructure.Utilities;
 public static class RetryHelper
 {
     /// <summary>Retry with exponential backoff</summary>
+    /// <remarks>Never retries <see cref="OperationCanceledException"/>; it propagates immediately. Cancelling the token aborts the backoff delay with an <see cref="OperationCanceledException"/>.</remarks>
     public static async Task<T> ExecuteWithRetryAsync<T>(
         Func<Task<T>> operation,
         int maxRetries = 3,
         int initialDelayMs = 100,
-        Func<Exception, int, bool>? shouldRetry = null)
+        Func<Exception, int, bool>? shouldRetry = null,
+        CancellationToken cancellationToken = default)
     {
         int attempt = 0;
         int delayMs = initialDelayMs;
@@ -25,7 +27,7 @@ public static class RetryHelper
             {
                 return await operation();
             }
-            catch (Exception ex) when (attempt < maxRetries)
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < maxRetries)
             {
                 if (shouldRetry is not null && !shouldRetry(ex, attempt))
                 {
@@ -33,17 +35,19 @@ public static class RetryHelper
                 }
 
                 attempt++;
-                await Task.Delay(delayMs);
+                await Task.Delay(delayMs, cancellationToken);
                 delayMs = (int)(delayMs * 1.5); // Exponential backoff
             }
         }
     }
 
     /// <summary>Retry with linear backoff</summary>
+    /// <remarks>Never retries <see cref="OperationCanceledException"/>; it propagates immediately. Cancelling the token aborts the backoff delay with an <see cref="OperationCanceledException"/>.</remarks>
     public static async Task<T> ExecuteWithLinearRetryAsync<T>(
         Func<Task<T>> operation,
         int maxRetries = 3,
-        int delayMs = 100)
+        int delayMs = 100,
+        CancellationToken cancellationToken = default)
     {
         int attempt = 0;
 
@@ -53,21 +57,22 @@ public static class RetryHelper
             {
                 return await operation();
             }
-            catch (Exception ex) when (attempt < maxRetries)
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < maxRetries)
             {
                 attempt++;
-                await Task.Delay(delayMs);
+                await Task.Delay(delayMs, cancellationToken);
             }
         }
     }
 
     /// <summary>Retry with jitter (random delay)</summary>
+    /// <remarks>Never retries <see cref="OperationCanceledException"/>; it propagates immediately. Cancelling the token aborts the backoff delay with an <see cref="OperationCanceledException"/>.</remarks>
     public static async Task<T> ExecuteWithJitterRetryAsync<T>(
         Func<Task<T>> operation,
         int maxRetries = 3,
-        int baseDelayMs = 100)
+        int baseDelayMs = 100,
+        CancellationToken cancellationToken = default)
     {
-        var random = new Random();
         int attempt = 0;
 
         while (true)
@@ -76,12 +81,12 @@ public static class RetryHelper
             {
                 return await operation();
             }
-            catch (Exception ex) when (attempt < maxRetries)
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < maxRetries)
             {
                 attempt++;
-                var jitter = random.Next(0, baseDelayMs);
+                var jitter = Random.Shared.Next(0, baseDelayMs);
                 var delay = baseDelayMs + jitter;
-                await Task.Delay(delay);
+                await Task.Delay(delay, cancellationToken);
             }
         }
     }
@@ -97,28 +102,57 @@ public static class RetryHelper
     }
 
     /// <summary>Timeout wrapper</summary>
+    /// <remarks>The operation cannot observe the timeout; it keeps running in the background after <see cref="TimeoutException"/> is thrown. Use the <see cref="CancellationToken"/> overload to let it stop.</remarks>
+    /// <exception cref="TimeoutException">Thrown when the operation does not complete within <paramref name="timeout"/>.</exception>
     public static async Task<T> ExecuteWithTimeoutAsync<T>(
         Func<Task<T>> operation,
         TimeSpan timeout)
     {
-        using var cts = new CancellationTokenSource(timeout);
+        return await ExecuteWithTimeoutAsync<T>(_ => operation(), timeout);
+    }
+
+    /// <summary>Timeout wrapper whose operation receives a token that is cancelled when the timeout elapses</summary>
+    /// <exception cref="TimeoutException">Thrown when the operation does not complete within <paramref name="timeout"/>.</exception>
+    /// <exception cref="OperationCanceledException">Thrown when the caller's token is cancelled before the operation completes.</exception>
+    public static async Task<T> ExecuteWithTimeoutAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var operationTask = operation(timeoutCts.Token);
 
         try
         {
-            return await operation();
+            return await operationTask.WaitAsync(timeout, cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException) when (!operationTask.IsCompleted)
         {
+            timeoutCts.Cancel();
             throw new TimeoutException($"Operation timed out after {timeout.TotalSeconds} seconds");
         }
     }
 
     /// <summary>Retry with timeout</summary>
+    /// <remarks>Each attempt is bounded by <paramref name="operationTimeoutMs"/>. A timed-out attempt is retried like any other failure; <see cref="OperationCanceledException"/> is not retried.</remarks>
     public static async Task<T> ExecuteWithRetryAndTimeoutAsync<T>(
         Func<Task<T>> operation,
         int maxRetries = 3,
         int operationTimeoutMs = 5000,
-        int delayMs = 100)
+        int delayMs = 100,
+        CancellationToken cancellationToken = default)
+    {
+        return await ExecuteWithRetryAndTimeoutAsync<T>(_ => operation(), maxRetries, operationTimeoutMs, delayMs, cancellationToken);
+    }
+
+    /// <summary>Retry with timeout whose operation receives a per-attempt token that is cancelled when that attempt times out</summary>
+    /// <remarks>Each attempt is bounded by <paramref name="operationTimeoutMs"/>. A timed-out attempt is retried like any other failure; <see cref="OperationCanceledException"/> is not retried.</remarks>
+    public static async Task<T> ExecuteWithRetryAndTimeoutAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        int maxRetries = 3,
+        int operationTimeoutMs = 5000,
+        int delayMs = 100,
+        CancellationToken cancellationToken = default)
     {
         int attempt = 0;
 
@@ -126,12 +160,12 @@ public static class RetryHelper
         {
             try
             {
-                return await ExecuteWithTimeoutAsync(operation, TimeSpan.FromMilliseconds(operationTimeoutMs));
+                return await ExecuteWithTimeoutAsync(operation, TimeSpan.FromMilliseconds(operationTimeoutMs), cancellationToken);
             }
-            catch (Exception ex) when (attempt < maxRetries)
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < maxRetries)
             {
                 attempt++;
-                await Task.Delay(delayMs);
+                await Task.Delay(delayMs, cancellationToken);
             }
         }
     }

@@ -45,7 +45,7 @@ public interface IEventBus
 /// <summary>In-process event bus implementation</summary>
 public class InProcessEventBus : IEventBus
 {
-    private readonly Dictionary<Type, List<Delegate>> _handlers = [];
+    private readonly Dictionary<Type, List<object>> _handlers = [];
     private readonly object _lockObj = new();
 
     /// <inheritdoc/>
@@ -60,32 +60,62 @@ public class InProcessEventBus : IEventBus
                 _handlers[eventType] = [];
             }
 
-            _handlers[eventType].Add((Func<TEvent, Task>)(async e => await handler.HandleAsync(e)));
+            _handlers[eventType].Add(handler);
         }
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Invokes every handler subscribed to <typeparamref name="TEvent"/> against a snapshot taken under the lock.
+    /// A handler that throws does not stop the remaining handlers; all failures are collected and rethrown
+    /// as an <see cref="AggregateException"/> after every handler has completed.
+    /// </summary>
+    /// <exception cref="AggregateException">Thrown when one or more handlers fail.</exception>
     public async Task PublishAsync<TEvent>(TEvent @event) where TEvent : DomainEvent
     {
         var eventType = typeof(TEvent);
-        List<Delegate>? handlerList;
+        object[] snapshot;
 
         lock (_lockObj)
         {
-            _handlers.TryGetValue(eventType, out handlerList);
+            if (!_handlers.TryGetValue(eventType, out var handlerList))
+            {
+                return;
+            }
+
+            snapshot = handlerList.ToArray();
         }
 
-        if (handlerList is null)
+        var errors = new List<Exception>();
+        var tasks = new List<Task>(snapshot.Length);
+
+        foreach (var item in snapshot)
         {
-            return;
+            try
+            {
+                tasks.Add(((IEventHandler<TEvent>)item).HandleAsync(@event));
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
         }
 
-        var tasks = handlerList
-            .Cast<Func<TEvent, Task>>()
-            .Select(handler => handler(@event))
-            .ToList();
+        foreach (var task in tasks)
+        {
+            try
+            {
+                await task;
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        }
 
-        await Task.WhenAll(tasks);
+        if (errors.Count > 0)
+        {
+            throw new AggregateException(errors);
+        }
     }
 
     /// <inheritdoc/>
@@ -97,7 +127,7 @@ public class InProcessEventBus : IEventBus
 
             if (_handlers.TryGetValue(eventType, out var list))
             {
-                list.RemoveAll(h => h.Target == handler);
+                list.RemoveAll(h => ReferenceEquals(h, handler));
             }
         }
     }

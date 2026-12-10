@@ -161,23 +161,37 @@ public class BatchProcessingService : IBatchProcessingService
                 CurrentTaskUrl = null
             });
 
-            // Process tasks with parallelization limit
+            // Process tasks with parallelization limit. failFast cancels the remaining tasks
+            // when a task fails and ContinueOnError is false.
             var pendingTasks = batch.Tasks.Where(t => t.State == ProcessingState.Pending).ToList();
-            var semaphore = new SemaphoreSlim(batch.MaxParallelTasks);
+            using var semaphore = new SemaphoreSlim(batch.MaxParallelTasks);
+            using var progressGate = new SemaphoreSlim(1, 1);
+            using var failFast = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var processingTasks = new List<Task>();
 
             for (int i = 0; i < pendingTasks.Count; i++)
             {
                 var task = pendingTasks[i];
-                processingTasks.Add(ProcessTaskAsync(task, batch, semaphore, i, pendingTasks.Count, progress, cancellationToken));
+                processingTasks.Add(ProcessTaskAsync(task, batch, semaphore, progressGate, failFast, i, pendingTasks.Count, progress));
             }
 
-            await Task.WhenAll(processingTasks);
+            try
+            {
+                await Task.WhenAll(processingTasks);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await FinalizeBatchAsync(batch, ProcessingState.Cancelled);
+                throw;
+            }
+            catch (Exception)
+            {
+                await FinalizeBatchAsync(batch, ProcessingState.Failed);
+                throw;
+            }
 
             // Update batch completion status
-            batch.State = batch.FailedTasks == 0 ? ProcessingState.Completed : ProcessingState.Failed;
-            batch.CompletedAt = DateTime.UtcNow;
-            await _batchRepository.UpdateAsync(batch);
+            await FinalizeBatchAsync(batch, batch.FailedTasks == 0 ? ProcessingState.Completed : ProcessingState.Failed);
 
             _logger.LogInformation("Batch processing completed for batch {BatchId}: {Succeeded} succeeded, {Failed} failed",
                 batch.Id, batch.CompletedTasks, batch.FailedTasks);
@@ -195,6 +209,10 @@ public class BatchProcessingService : IBatchProcessingService
             return batch;
         }
         catch (CoubDownloaderException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             throw;
         }
@@ -354,20 +372,72 @@ public class BatchProcessingService : IBatchProcessingService
         }
     }
 
+    /// <summary>Sets a terminal state and CompletedAt on the batch and persists it.</summary>
+    private async Task FinalizeBatchAsync(BatchJob batch, ProcessingState state)
+    {
+        batch.State = state;
+        batch.CompletedAt = DateTime.UtcNow;
+        await _batchRepository.UpdateAsync(batch);
+    }
+
+    /// <summary>Increments the completed counter and persists progress, one update at a time.</summary>
+    private async Task RecordCompletedTaskAsync(BatchJob batch, SemaphoreSlim progressGate)
+    {
+        await progressGate.WaitAsync();
+        try
+        {
+            batch.CompletedTasks++;
+            await _batchRepository.UpdateProgressAsync(batch.Id, batch.CompletedTasks, batch.FailedTasks);
+        }
+        finally
+        {
+            progressGate.Release();
+        }
+    }
+
+    /// <summary>Increments the failed counter and persists the batch, one update at a time.</summary>
+    private async Task RecordFailedTaskAsync(BatchJob batch, SemaphoreSlim progressGate)
+    {
+        await progressGate.WaitAsync();
+        try
+        {
+            batch.FailedTasks++;
+            await _batchRepository.UpdateAsync(batch);
+        }
+        finally
+        {
+            progressGate.Release();
+        }
+    }
+
     /// <summary>Process a single task within a batch</summary>
     private async Task ProcessTaskAsync(
         DownloadTask task,
         BatchJob batch,
         SemaphoreSlim semaphore,
+        SemaphoreSlim progressGate,
+        CancellationTokenSource failFast,
         int taskIndex,
         int totalTasks,
-        IProgress<BatchProgress>? progress,
-        CancellationToken cancellationToken)
+        IProgress<BatchProgress>? progress)
     {
         ArgumentNullException.ThrowIfNull(task);
         ArgumentNullException.ThrowIfNull(batch);
 
-        await semaphore.WaitAsync(cancellationToken);
+        var cancellationToken = failFast.Token;
+
+        try
+        {
+            await semaphore.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Never started: record it as cancelled
+            task.State = ProcessingState.Cancelled;
+            task.CompletedAt = DateTime.UtcNow;
+            await _taskRepository.UpdateAsync(task);
+            throw;
+        }
 
         try
         {
@@ -398,8 +468,7 @@ public class BatchProcessingService : IBatchProcessingService
             await _taskRepository.UpdateAsync(task);
 
             // Update batch progress
-            batch.CompletedTasks++;
-            await _batchRepository.UpdateProgressAsync(batch.Id, batch.CompletedTasks, batch.FailedTasks);
+            await RecordCompletedTaskAsync(batch, progressGate);
 
             _logger.LogInformation("Successfully processed task {TaskIndex}/{TotalTasks} for video {VideoId} in batch {BatchId} in {ElapsedMs}ms",
                 taskIndex + 1, totalTasks, task.Id, batch.Id, (long)stopwatch.Elapsed.TotalMilliseconds);
@@ -426,10 +495,8 @@ public class BatchProcessingService : IBatchProcessingService
             task.State = ProcessingState.Failed;
             task.ErrorMessage = ex.Message;
             task.CompletedAt = DateTime.UtcNow;
-            batch.FailedTasks++;
-
             await _taskRepository.UpdateAsync(task);
-            await _batchRepository.UpdateAsync(batch);
+            await RecordFailedTaskAsync(batch, progressGate);
 
             _logger.LogError(ex, "Failed to process task {TaskIndex}/{TotalTasks} for video {VideoId} in batch {BatchId}",
                 taskIndex + 1, totalTasks, task.Id, batch.Id);
@@ -446,6 +513,7 @@ public class BatchProcessingService : IBatchProcessingService
 
             if (!batch.ContinueOnError)
             {
+                failFast.Cancel();
                 throw new BatchProcessingException(batch.Id, batch.FailedTasks, $"Batch job failed: {ex.Message}")
                 {
                     BatchJobId = batch.Id,
@@ -458,10 +526,8 @@ public class BatchProcessingService : IBatchProcessingService
             task.State = ProcessingState.Failed;
             task.ErrorMessage = ex.Message;
             task.CompletedAt = DateTime.UtcNow;
-            batch.FailedTasks++;
-
             await _taskRepository.UpdateAsync(task);
-            await _batchRepository.UpdateAsync(batch);
+            await RecordFailedTaskAsync(batch, progressGate);
 
             _logger.LogError(ex, "Failed to process task {TaskIndex}/{TotalTasks} for video {VideoId} in batch {BatchId}",
                 taskIndex + 1, totalTasks, task.Id, batch.Id);
@@ -478,6 +544,7 @@ public class BatchProcessingService : IBatchProcessingService
 
             if (!batch.ContinueOnError)
             {
+                failFast.Cancel();
                 throw new BatchProcessingException(batch.Id, batch.FailedTasks, $"Batch job failed: {ex.Message}")
                 {
                     BatchJobId = batch.Id,

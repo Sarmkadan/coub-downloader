@@ -320,8 +320,12 @@ public class BatchProcessingServiceTests
             }
         };
 
+        // The batch is a reference type that is mutated later, so capture its state at call time.
+        var persisted = new List<(ProcessingState State, bool HasCompletedAt)>();
         _mockBatchRepository.Setup(repo => repo.GetByIdAsync(batchId)).ReturnsAsync(batch);
-        _mockBatchRepository.Setup(repo => repo.UpdateAsync(It.IsAny<BatchJob>())).ReturnsAsync(batch);
+        _mockBatchRepository.Setup(repo => repo.UpdateAsync(It.IsAny<BatchJob>()))
+            .Callback<BatchJob>(b => persisted.Add((b.State, b.CompletedAt != null)))
+            .ReturnsAsync(batch);
         _mockTaskRepository.Setup(repo => repo.UpdateStateAsync(It.IsAny<string>(), It.IsAny<ProcessingState>()))
             .Returns(Task.CompletedTask);
         _mockTaskRepository.Setup(repo => repo.UpdateAsync(It.IsAny<DownloadTask>())).ReturnsAsync((DownloadTask t) => t);
@@ -336,12 +340,109 @@ public class BatchProcessingServiceTests
             });
 
         // Act & Assert
-        // StartBatchAsync wraps the OperationCanceledException from Task.WhenAll into BatchProcessingException
-        await FluentActions.Awaiting(() => _sut.StartBatchAsync(batchId, null, cts.Token)).Should().ThrowAsync<BatchProcessingException>();
+        await FluentActions.Awaiting(() => _sut.StartBatchAsync(batchId, null, cts.Token)).Should().ThrowAsync<OperationCanceledException>();
 
-        // The task is marked as cancelled; StartBatchAsync does not move the batch itself to Cancelled
+        // The task and the batch are both marked as cancelled, and the batch is persisted with CompletedAt set
         batch.Tasks.First().State.Should().Be(ProcessingState.Cancelled);
+        batch.State.Should().Be(ProcessingState.Cancelled);
+        batch.CompletedAt.Should().NotBeNull();
+        persisted.Last().Should().Be((ProcessingState.Cancelled, true));
         _mockTaskRepository.Verify(repo => repo.UpdateAsync(It.Is<DownloadTask>(t => t.State == ProcessingState.Cancelled)), Times.Once);
+    }
+
+/// <summary>
+/// Tests that 50 tasks running with MaxParallelTasks 8 all update the shared completed counter,
+/// so none of the increments are lost under parallelism.
+/// </summary>
+    [Fact]
+    public async Task StartBatchAsync_ManyTasksInParallel_CountsEveryCompletion()
+    {
+        // Arrange
+        var batchId = "batch123";
+        var tasks = Enumerable.Range(1, 50)
+            .Select(i => new DownloadTask { Id = $"task{i}", Url = $"http://coub.com/{i}", OutputPath = $"/path/to/output/{i}.mp4", State = ProcessingState.Pending })
+            .ToList();
+        var batch = new BatchJob
+        {
+            Id = batchId,
+            Name = "Batch",
+            OutputDirectory = "/path/to/output",
+            State = ProcessingState.Pending,
+            TotalTasks = tasks.Count,
+            MaxParallelTasks = 8,
+            Tasks = tasks
+        };
+
+        _mockBatchRepository.Setup(repo => repo.GetByIdAsync(batchId)).ReturnsAsync(batch);
+        _mockBatchRepository.Setup(repo => repo.UpdateAsync(It.IsAny<BatchJob>())).ReturnsAsync(batch);
+        _mockBatchRepository.Setup(repo => repo.UpdateProgressAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>()))
+            .Returns(Task.CompletedTask);
+        _mockTaskRepository.Setup(repo => repo.UpdateStateAsync(It.IsAny<string>(), It.IsAny<ProcessingState>()))
+            .Returns(Task.CompletedTask);
+        _mockTaskRepository.Setup(repo => repo.UpdateAsync(It.IsAny<DownloadTask>())).ReturnsAsync((DownloadTask t) => t);
+        _mockDownloadService.Setup(ds => ds.DownloadVideoAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string url, CancellationToken ct) =>
+            {
+                await Task.Yield();
+                return new CoubVideo { Url = url };
+            });
+
+        // Act
+        var result = await _sut.StartBatchAsync(batchId, null);
+
+        // Assert
+        result.CompletedTasks.Should().Be(50);
+        result.FailedTasks.Should().Be(0);
+        result.State.Should().Be(ProcessingState.Completed);
+        _mockBatchRepository.Verify(repo => repo.UpdateProgressAsync(batchId, 50, 0), Times.Once);
+    }
+
+/// <summary>
+/// Tests that with ContinueOnError false a failing task leaves the batch in Failed with CompletedAt set,
+/// and the remaining tasks are not started.
+/// </summary>
+    [Fact]
+    public async Task StartBatchAsync_TaskFailsWithoutContinueOnError_LeavesBatchFailed()
+    {
+        // Arrange
+        var batchId = "batch123";
+        var batch = new BatchJob
+        {
+            Id = batchId,
+            Name = "Batch",
+            OutputDirectory = "/path/to/output",
+            State = ProcessingState.Pending,
+            TotalTasks = 3,
+            MaxParallelTasks = 1,
+            ContinueOnError = false,
+            Tasks = new List<DownloadTask>
+            {
+                new() { Id = "task1", Url = "http://coub.com/1", OutputPath = "/path/to/output/1.mp4", State = ProcessingState.Pending },
+                new() { Id = "task2", Url = "http://coub.com/2", OutputPath = "/path/to/output/2.mp4", State = ProcessingState.Pending },
+                new() { Id = "task3", Url = "http://coub.com/3", OutputPath = "/path/to/output/3.mp4", State = ProcessingState.Pending }
+            }
+        };
+
+        // The batch is a reference type that is mutated later, so capture its state at call time.
+        var persisted = new List<(ProcessingState State, bool HasCompletedAt)>();
+        _mockBatchRepository.Setup(repo => repo.GetByIdAsync(batchId)).ReturnsAsync(batch);
+        _mockBatchRepository.Setup(repo => repo.UpdateAsync(It.IsAny<BatchJob>()))
+            .Callback<BatchJob>(b => persisted.Add((b.State, b.CompletedAt != null)))
+            .ReturnsAsync(batch);
+        _mockTaskRepository.Setup(repo => repo.UpdateStateAsync(It.IsAny<string>(), It.IsAny<ProcessingState>()))
+            .Returns(Task.CompletedTask);
+        _mockTaskRepository.Setup(repo => repo.UpdateAsync(It.IsAny<DownloadTask>())).ReturnsAsync((DownloadTask t) => t);
+        _mockDownloadService.Setup(ds => ds.DownloadVideoAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Exception("Download failed"));
+
+        // Act & Assert
+        await FluentActions.Awaiting(() => _sut.StartBatchAsync(batchId, null)).Should().ThrowAsync<BatchProcessingException>();
+
+        batch.State.Should().Be(ProcessingState.Failed);
+        batch.CompletedAt.Should().NotBeNull();
+        persisted.Last().Should().Be((ProcessingState.Failed, true));
+        _mockDownloadService.Verify(ds => ds.DownloadVideoAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+        batch.Tasks.Skip(1).Should().AllSatisfy(t => t.State.Should().Be(ProcessingState.Cancelled));
     }
 
     // Test cases for CancelBatchAsync

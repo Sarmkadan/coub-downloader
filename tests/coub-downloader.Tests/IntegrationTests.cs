@@ -3,7 +3,6 @@ using System.Collections.Generic; // Added for List
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using CoubDownloader.Application.Services;
@@ -131,17 +130,8 @@ public class IntegrationTests
 		Directory.CreateDirectory(outputDir);
 
 		// Mock Coub API client response
-		var videoId = "integrationtest";
-		var coubApiResponse = new CoubVideoInfo
-		{
-			Id = videoId,
-			Title = "Integration Test Coub",
-			Duration = 10.0,
-			HasAudio = true,
-			ChannelUrl = "test_channel",
-			ViewCount = 100
-		};
-		var jsonResponse = JsonSerializer.Serialize(coubApiResponse);
+		var videoId = "1001";
+		var jsonResponse = """{"id": 1001, "title": "Integration Test Coub", "duration": 10.0, "views_count": 100, "channel": {"permalink": "test_channel"}, "audio_file_url": "https://example.test/audio.mp3"}""";
 
 		SetupHttpResponse(HttpStatusCode.OK, jsonResponse);
 

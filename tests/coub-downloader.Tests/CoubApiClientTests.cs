@@ -101,15 +101,7 @@ public class CoubApiClientTests
     {
         // Arrange
         var url = "https://coub.com/view/testcoub";
-        var videoId = "testcoub";
-        var apiResponse = new CoubVideoInfo
-        {
-            Id = videoId,
-            Title = "API Fetched Coub",
-            Duration = 10,
-            HasAudio = true
-        };
-        var jsonResponse = JsonSerializer.Serialize(apiResponse);
+        var jsonResponse = """{"id": 4242, "title": "API Fetched Coub", "duration": 10.5, "views_count": 7, "channel": {"permalink": "chan", "title": "Chan"}, "audio_file_url": "https://example.test/a.mp3"}""";
 
         CoubVideoInfo? outInfo = null; // for TryGet
         _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outInfo!))
@@ -121,15 +113,76 @@ public class CoubApiClientTests
         var result = await _sut.GetVideoInfoAsync(url);
 
         // Assert
-        result.Should().BeEquivalentTo(apiResponse);
+        result.Should().NotBeNull();
+        result!.Id.Should().Be("4242");
+        result.Title.Should().Be("API Fetched Coub");
+        result.Duration.Should().Be(10.5);
+        result.ViewCount.Should().Be(7);
+        result.ChannelUrl.Should().Be("https://coub.com/chan");
+        result.HasAudio.Should().BeTrue();
         _mockCache.Verify(c => c.TryGet(It.IsAny<string>(), out It.Ref<CoubVideoInfo?>.IsAny), Times.Once);
         _mockHttpMessageHandler.Protected().Verify(
             "SendAsync",
             Times.Once(),
             ItExpr.Is<HttpRequestMessage>(req => req.RequestUri == new Uri("https://coub.com/api/v2/coubs/testcoub")),
             ItExpr.IsAny<CancellationToken>());
-        _mockCache.Verify(c => c.Set(It.IsAny<string>(), It.Is<CoubVideoInfo>(info => info.Id == videoId), It.IsAny<TimeSpan>()), Times.Once);
+        _mockCache.Verify(c => c.Set(It.IsAny<string>(), It.Is<CoubVideoInfo>(info => info.Id == "4242"), It.IsAny<TimeSpan>()), Times.Once);
         _mockLogger.Verify(l => l.LogInfo(It.IsAny<string>(), "CoubApiClient"), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CoubApiClient.GetVideoInfoAsync"/> maps a snake_case payload without audio fields
+    /// and with a string id, leaving <see cref="CoubVideoInfo.HasAudio"/> false and <see cref="CoubVideoInfo.ChannelUrl"/> null when no channel is present.
+    /// </summary>
+    [Fact]
+    public async Task GetVideoInfoAsync_PayloadWithoutAudioOrChannel_MapsFalseAndNull()
+    {
+        // Arrange
+        var url = "https://coub.com/view/silentcoub";
+        var jsonResponse = """{"id": "silentcoub", "title": "Silent", "duration": 3, "views_count": 0, "audio_versions": null}""";
+
+        CoubVideoInfo? outInfo = null;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outInfo!))
+            .Returns(false);
+        SetupHttpResponse(HttpStatusCode.OK, jsonResponse);
+        _mockCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<CoubVideoInfo>(), It.IsAny<TimeSpan>()));
+
+        // Act
+        var result = await _sut.GetVideoInfoAsync(url);
+
+        // Assert
+        result.Should().NotBeNull();
+        result!.Id.Should().Be("silentcoub");
+        result.Title.Should().Be("Silent");
+        result.Duration.Should().Be(3);
+        result.ViewCount.Should().Be(0);
+        result.ChannelUrl.Should().BeNull();
+        result.HasAudio.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CoubApiClient.GetVideoInfoAsync"/> returns null and logs an error when the API returns malformed JSON,
+    /// instead of letting the <see cref="JsonException"/> escape.
+    /// </summary>
+    [Fact]
+    public async Task GetVideoInfoAsync_ApiReturnsMalformedJson_ReturnsNullAndLogsError()
+    {
+        // Arrange
+        var url = "https://coub.com/view/brokencoub";
+        var malformedJsonResponse = @"{ ""id"": 1, ""title"": ";
+
+        CoubVideoInfo? outInfo = null;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outInfo!))
+            .Returns(false);
+        SetupHttpResponse(HttpStatusCode.OK, malformedJsonResponse);
+
+        // Act
+        var result = await _sut.GetVideoInfoAsync(url);
+
+        // Assert
+        result.Should().BeNull();
+        _mockLogger.Verify(l => l.LogError(It.IsAny<string>(), It.IsAny<JsonException>(), "CoubApiClient"), Times.Once);
+        _mockCache.Verify(c => c.Set(It.IsAny<string>(), It.IsAny<CoubVideoInfo>(), It.IsAny<TimeSpan>()), Times.Never);
     }
 
     /// <summary>
@@ -351,6 +404,32 @@ public class CoubApiClientTests
             ItExpr.Is<HttpRequestMessage>(req => req.RequestUri!.Query.Contains($"q={Uri.EscapeDataString(query)}") && req.RequestUri.Query.Contains($"limit={limit}")),
             ItExpr.IsAny<CancellationToken>());
         _mockCache.Verify(c => c.Set(It.IsAny<string>(), It.Is<List<CoubVideoInfo>>(list => list.Count == limit), It.IsAny<TimeSpan>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CoubApiClient.SearchVideosAsync"/> reads numeric ids from the API as strings
+    /// instead of failing the whole search.
+    /// </summary>
+    [Fact]
+    public async Task SearchVideosAsync_NumericIds_ReturnsVideosWithStringIds()
+    {
+        // Arrange
+        var query = "numeric ids";
+        var limit = 10;
+        var jsonResponse = """{"coubs": [{"id": 101, "title": "First"}, {"id": 202, "title": "Second"}]}""";
+
+        List<CoubVideoInfo>? outList = null;
+        _mockCache.Setup(c => c.TryGet(It.IsAny<string>(), out outList!))
+            .Returns(false);
+        SetupHttpResponse(HttpStatusCode.OK, jsonResponse);
+        _mockCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<List<CoubVideoInfo>>(), It.IsAny<TimeSpan>()));
+
+        // Act
+        var result = await _sut.SearchVideosAsync(query, limit);
+
+        // Assert
+        result.Select(v => (v.Id, v.Title)).Should().Equal(("101", "First"), ("202", "Second"));
+        _mockLogger.Verify(l => l.LogError(It.IsAny<string>(), It.IsAny<Exception>(), "CoubApiClient"), Times.Never);
     }
 
     /// <summary>

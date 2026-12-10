@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CoubDownloader.Domain.Models;
 using CoubDownloader.Infrastructure.Caching;
 using CoubDownloader.Infrastructure.Middleware;
@@ -116,7 +117,8 @@ public class CoubApiClient : ICoubApiClient
             response.EnsureSuccessStatusCode();
 
             var json = await response.Content.ReadAsStringAsync(cancellationToken);
-            var info = JsonSerializer.Deserialize<CoubVideoInfo>(json);
+            var payload = JsonSerializer.Deserialize<CoubVideoResponse>(json);
+            var info = payload is null ? null : MapVideoInfo(payload);
 
             if (info is not null)
             {
@@ -129,6 +131,11 @@ public class CoubApiClient : ICoubApiClient
         catch (HttpRequestException ex)
         {
             _logger.LogError($"Failed to fetch video info for {url}", ex, "CoubApiClient");
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogError($"Failed to parse video info for {url}", ex, "CoubApiClient");
             return null;
         }
     }
@@ -202,7 +209,7 @@ public class CoubApiClient : ICoubApiClient
                 .Take(limit)
                 .Select(elem => new CoubVideoInfo
                 {
-                    Id = elem.GetProperty("id").GetString() ?? "",
+                    Id = ReadId(elem.GetProperty("id")) ?? "",
                     Title = elem.GetProperty("title").GetString() ?? ""
                 })
                 .ToList();
@@ -227,6 +234,73 @@ public class CoubApiClient : ICoubApiClient
         var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         return segments.LastOrDefault();
     }
+
+    /// <summary>Reads the Coub id, which the API sends as either a JSON number or a string</summary>
+    private static string? ReadId(JsonElement id) => id.ValueKind switch
+    {
+        JsonValueKind.String => id.GetString(),
+        JsonValueKind.Number => id.GetRawText(),
+        _ => null
+    };
+
+    private static CoubVideoInfo MapVideoInfo(CoubVideoResponse payload) => new()
+    {
+        Id = ReadId(payload.Id) ?? "",
+        Title = payload.Title ?? "",
+        ViewCount = payload.ViewsCount ?? 0,
+        Duration = payload.Duration ?? 0,
+        ChannelUrl = string.IsNullOrWhiteSpace(payload.Channel?.Permalink)
+            ? null
+            : $"https://coub.com/{payload.Channel.Permalink}",
+        HasAudio = HasAudioTrack(payload)
+    };
+
+    private static bool HasAudioTrack(CoubVideoResponse payload)
+    {
+        if (!string.IsNullOrWhiteSpace(payload.AudioFileUrl))
+        {
+            return true;
+        }
+
+        return payload.AudioVersions.ValueKind switch
+        {
+            JsonValueKind.Array => payload.AudioVersions.GetArrayLength() > 0,
+            JsonValueKind.Object => payload.AudioVersions.EnumerateObject().Any(),
+            _ => false
+        };
+    }
+}
+
+/// <summary>Raw coub payload as returned by the Coub API (snake_case)</summary>
+internal sealed class CoubVideoResponse
+{
+    [JsonPropertyName("id")]
+    public JsonElement Id { get; set; }
+
+    [JsonPropertyName("title")]
+    public string? Title { get; set; }
+
+    [JsonPropertyName("views_count")]
+    public int? ViewsCount { get; set; }
+
+    [JsonPropertyName("duration")]
+    public double? Duration { get; set; }
+
+    [JsonPropertyName("channel")]
+    public CoubChannelResponse? Channel { get; set; }
+
+    [JsonPropertyName("audio_file_url")]
+    public string? AudioFileUrl { get; set; }
+
+    [JsonPropertyName("audio_versions")]
+    public JsonElement AudioVersions { get; set; }
+}
+
+/// <summary>Channel block nested in a coub payload</summary>
+internal sealed class CoubChannelResponse
+{
+    [JsonPropertyName("permalink")]
+    public string? Permalink { get; set; }
 }
 
 /// <summary>Coub video information from API</summary>

@@ -8,7 +8,9 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using CoubDownloader.Application.Services;
 using CoubDownloader.Domain.Enums;
+using CoubDownloader.Domain.Exceptions;
 using CoubDownloader.Domain.Models;
+using CoubDownloader.Infrastructure.Utilities;
 
 namespace CoubDownloader.Presentation.CLI;
 
@@ -51,8 +53,9 @@ public class CommandLineInterface
 	/// Executes the command-line interface with provided arguments.
 	/// </summary>
 	/// <param name="args">Command-line arguments passed to the application.</param>
+	/// <param name="cancellationToken">Cancels a running download; a cancelled download returns exit code 1.</param>
 	/// <returns>Exit code: 0 for success, 1 for failure.</returns>
-	public async Task<int> ExecuteAsync(string[] args)
+	public async Task<int> ExecuteAsync(string[] args, CancellationToken cancellationToken = default)
 	{
 		try
 		{
@@ -68,7 +71,7 @@ public class CommandLineInterface
 
 			return command switch
 			{
-				"download" => await HandleDownloadCommand(args),
+				"download" => await HandleDownloadCommand(args, cancellationToken),
 				"convert" => await HandleConvertCommand(args),
 				"batch" => await HandleBatchCommand(args),
 				"info" => await HandleInfoCommand(args),
@@ -84,7 +87,7 @@ public class CommandLineInterface
 	}
 	}
 
-	private async Task<int> HandleDownloadCommand(string[] args)
+	private async Task<int> HandleDownloadCommand(string[] args, CancellationToken cancellationToken)
 	{
 		var options = _commandParser.ParseDownloadOptions(args);
 
@@ -97,18 +100,118 @@ public class CommandLineInterface
 		Console.WriteLine($"📥 Downloading from: {options.Url}");
 		Console.WriteLine($" Output: {options.OutputPath ?? "default"}");
 
-		var video = await _downloadService.DownloadVideoAsync(options.Url);
-
-		if (video is not null)
+		try
 		{
-			Console.WriteLine($"✓ Download completed: {video.Title}");
+			var video = await _downloadService.DownloadVideoAsync(options.Url, cancellationToken);
+
+			if (video is null)
+			{
+				DisplayError("Download failed");
+				return 1;
+			}
+
+			Console.WriteLine($" Title: {video.Title}");
 			Console.WriteLine($" Duration: {video.Duration}s");
 			Console.WriteLine($" Resolution: {video.Width}x{video.Height}");
+
+			if (string.IsNullOrWhiteSpace(video.SourceUrl))
+			{
+				DisplayError("Video has no downloadable source URL");
+				return 1;
+			}
+
+			var outputPath = ResolveDownloadPath(options.OutputPath, video);
+
+			// Progress callbacks from Progress<T> are dispatched asynchronously, so they are suppressed
+			// once the download has finished to keep the final line from being overwritten.
+			var progressLock = new object();
+			var progressStopped = false;
+			var progress = new Progress<int>(percent =>
+			{
+				lock (progressLock)
+				{
+					if (!progressStopped)
+					{
+						Console.Write($"\r Progress: {percent}%");
+					}
+				}
+			});
+
+			string filePath;
+			try
+			{
+				filePath = await _downloadService.DownloadVideoFileAsync(video.SourceUrl, outputPath, progress, cancellationToken);
+			}
+			finally
+			{
+				lock (progressLock)
+				{
+					progressStopped = true;
+					Console.WriteLine();
+				}
+			}
+
+			if (!await _downloadService.VerifyDownloadAsync(filePath, cancellationToken))
+			{
+				DisplayError($"Downloaded file failed verification: {filePath}");
+				return 1;
+			}
+
+			var fileInfo = new FileInfo(filePath);
+			Console.WriteLine($"✓ Download completed: {fileInfo.FullName}");
+			Console.WriteLine($" Size: {FileUtilities.FormatFileSize(fileInfo.Length)}");
 			return 0;
 		}
+		catch (CoubDownloaderException ex)
+		{
+			DisplayError(ex.Message);
+			return 1;
+		}
+		catch (OperationCanceledException)
+		{
+			DisplayError("Download cancelled");
+			return 1;
+		}
+	}
 
-		DisplayError($"Download failed");
-		return 1;
+	/// <summary>
+	/// Resolves the file path a downloaded video is written to.
+	/// </summary>
+	/// <param name="outputPath">The <c>--output</c> value; <c>null</c> or whitespace selects the default file name.</param>
+	/// <param name="video">The video whose title (or id) names the default file.</param>
+	/// <returns>
+	/// The output path itself, a file named after the video inside <paramref name="outputPath"/> when it is an
+	/// existing directory or ends with a separator, or a file named after the video in the current directory.
+	/// </returns>
+	private static string ResolveDownloadPath(string? outputPath, CoubVideo video)
+	{
+		var fileName = GetDefaultFileName(video);
+
+		if (string.IsNullOrWhiteSpace(outputPath))
+		{
+			return fileName;
+		}
+
+		if (outputPath.EndsWith(Path.DirectorySeparatorChar) ||
+			outputPath.EndsWith(Path.AltDirectorySeparatorChar) ||
+			Directory.Exists(outputPath))
+		{
+			return Path.Combine(outputPath, fileName);
+		}
+
+		return outputPath;
+	}
+
+	private static string GetDefaultFileName(CoubVideo video)
+	{
+		// Sanitize without an extension first so an empty title is detected before ".mp4" is appended.
+		var baseName = FileUtilities.GenerateSafeFileName(video.Title ?? string.Empty, string.Empty);
+		if (baseName.Length == 0)
+		{
+			baseName = FileUtilities.GenerateSafeFileName(video.Id ?? string.Empty, string.Empty);
+		}
+
+		return FileUtilities.GenerateSafeFileName(baseName, ".mp4");
 	}
 
 	private async Task<int> HandleConvertCommand(string[] args)
@@ -236,10 +339,10 @@ coub-downloader <command> [options]
 
 COMMANDS:
 
-download	Download a Coub video
+download	Download a Coub video file
 Options:
 	--url <url>	Coub video URL (required)
-	--output <path>	Output file path
+	--output <path>	Output file path, or a directory to save into (default: <title>.mp4 in the current directory)
 	--format <fmt>	MP4 or WEBM (default: MP4)
 	--quality <level>	Low, Medium, High, Ultra (default: High)
 

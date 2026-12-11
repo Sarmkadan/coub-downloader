@@ -258,13 +258,56 @@ public class CommandLineInterface
 	{
 		var options = _commandParser.ParseBatchOptions(args);
 
-		if (options.Files?.Count == 0)
+		var urls = new List<string>();
+		if (options.Files is not null)
 		{
-			DisplayError("At least one file is required");
+			urls.AddRange(options.Files.Where(url => !string.IsNullOrWhiteSpace(url)));
+		}
+
+		var inputFileIndex = Array.FindIndex(args, arg => string.Equals(arg, "--input-file", StringComparison.OrdinalIgnoreCase));
+		if (inputFileIndex >= 0)
+		{
+			var inputFile = inputFileIndex + 1 < args.Length ? args[inputFileIndex + 1] : null;
+			if (string.IsNullOrWhiteSpace(inputFile))
+			{
+				DisplayError("--input-file requires a file path");
+				return 1;
+			}
+
+			if (!File.Exists(inputFile))
+			{
+				DisplayError($"Input file not found: {inputFile}");
+				return 1;
+			}
+
+			urls.AddRange(File.ReadAllLines(inputFile)
+				.Select(line => line.Trim())
+				.Where(line => line.Length > 0 && !line.StartsWith('#')));
+		}
+
+		if (urls.Count == 0)
+		{
+			DisplayError("At least one Coub URL is required. Use --files <url1,url2,...> or --input-file <path>");
 			return 1;
 		}
 
-		Console.WriteLine($"📦 Processing {options.Files?.Count ?? 0} files");
+		var tasks = new List<DownloadTask>();
+		foreach (var url in urls)
+		{
+			var videoId = ValidationHelper.IsValidCoubUrl(url)
+				? new Uri(url).AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()
+				: null;
+
+			if (videoId is null)
+			{
+				DisplayError($"Not a Coub video URL: {url}");
+				return 1;
+			}
+
+			tasks.Add(new DownloadTask { Id = Guid.NewGuid().ToString(), VideoId = videoId, Url = url });
+		}
+
+		Console.WriteLine($"📦 Processing {tasks.Count} files");
 
 		var job = await _batchService.CreateBatchJobAsync(
 			options.Name ?? "Batch Job",
@@ -272,7 +315,22 @@ public class CommandLineInterface
 			new ConversionSettings { Format = options.Format, Quality = options.Quality });
 
 		Console.WriteLine($"✓ Batch job created: {job.Id}");
-		return 0;
+
+		await _batchService.AddTasksAsync(job.Id, tasks);
+		var progress = new Progress<BatchProgress>(value =>
+			Console.WriteLine($"{value.Completed}/{value.Failed}/{value.Total}"));
+		var result = await _batchService.StartBatchAsync(job.Id, progress);
+
+		Console.WriteLine($"Summary: {result.CompletedTasks} completed, {result.FailedTasks} failed, {result.TotalTasks} total");
+
+		if (result.FailedTasks == 0)
+		{
+			Console.WriteLine("✓ Batch completed");
+			return 0;
+		}
+
+		DisplayError($"Batch finished with {result.FailedTasks} failed task(s)");
+		return 1;
 	}
 
 	private async Task<int> HandleInfoCommand(string[] args)
@@ -356,9 +414,10 @@ Options:
 	--height <px>	Video height
 	--fps <num>	Frame rate (default: 30)
 
-batch	Process multiple videos
+batch	Download multiple Coub videos
 Options:
-	--files <f1,f2,...>	Comma-separated file list
+	--files <url1,url2,...>	Comma-separated Coub video URLs
+	--input-file <path>	Text file with one Coub video URL per line (blank lines and lines starting with # are skipped)
 	--output <dir>	Output directory
 	--name <name>	Batch job name
 	--format <fmt>	Output format
@@ -374,7 +433,8 @@ help	Show this help message
 EXAMPLES:
 coub-downloader download --url https://coub.com/view/abc123
 coub-downloader convert --input video.mp4 --quality Ultra --width 1080
-coub-downloader batch --files file1.mp4,file2.mp4 --output ./converted
+coub-downloader batch --files https://coub.com/view/abc123,https://coub.com/view/def456 --output ./converted
+coub-downloader batch --input-file urls.txt --output ./converted
 coub-downloader info --url https://coub.com/view/abc123
 
 For more information, visit: https://github.com/vladyslav-zaiets/coub-downloader

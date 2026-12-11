@@ -6,8 +6,11 @@
 
 using CoubDownloader.Application.Services;
 using CoubDownloader.Domain.Models.Options;
+using CoubDownloader.Infrastructure.Caching;
 using CoubDownloader.Infrastructure.Integration;
+using CoubDownloader.Infrastructure.Middleware;
 using CoubDownloader.Infrastructure.Repositories;
+using CoubDownloader.Presentation.CLI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -70,6 +73,27 @@ public static class DependencyInjection
         services
             .AddRepositories()
             .AddApplicationServices();
+
+        return services;
+    }
+
+    /// <summary>
+    /// Registers everything the command-line entry point needs: the application services, the logger and cache
+    /// that <c>CoubApiClient</c> depends on, the <see cref="CommandLineInterface"/> and the HTTP client factory.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="CommandLineInterface"/> is scoped because the services it uses are scoped, so resolve it from a scope.
+    /// The file logger writes to <c>./logs</c> relative to the working directory and creates that directory on first resolution.
+    /// </remarks>
+    public static IServiceCollection AddCoubDownloaderCli(this IServiceCollection services, IConfiguration configuration)
+    {
+        services
+            .AddCoubDownloaderServices(configuration)
+            .AddHttpClient();
+
+        services.AddSingleton<ILoggingService>(_ => new FileLoggingService("./logs"));
+        services.AddSingleton<ICacheService>(_ => new MemoryCacheService(3600));
+        services.AddScoped<CommandLineInterface>();
 
         return services;
     }

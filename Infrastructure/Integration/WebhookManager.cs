@@ -4,7 +4,9 @@
 // CTO & Software Architect
 // =============================================================================
 
-using System.Net.Http.Json;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using CoubDownloader.Infrastructure.Middleware;
 
@@ -13,6 +15,9 @@ namespace CoubDownloader.Infrastructure.Integration;
 /// <summary>Webhook manager for event notifications</summary>
 public class WebhookManager
 {
+    private const int MaxConsecutiveFailures = 10;
+    private const int MaxLoggedResponseBodyLength = 200;
+
     private readonly HttpClient _httpClient;
     private readonly ILoggingService _logger;
     private readonly List<WebhookSubscription> _subscriptions = [];
@@ -28,8 +33,18 @@ public class WebhookManager
     }
 
     /// <summary>Register a webhook subscription</summary>
+    /// <param name="webhookUrl">Absolute http or https URL that receives the deliveries</param>
+    /// <param name="eventType">The event type this subscription receives</param>
+    /// <param name="secret">HMAC-SHA256 key for signing deliveries; null or empty sends them unsigned</param>
+    /// <exception cref="ArgumentException">Thrown when webhookUrl is not an absolute http or https URI</exception>
     public void Subscribe(string webhookUrl, WebhookEventType eventType, string? secret = null)
     {
+        if (!Uri.TryCreate(webhookUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new ArgumentException("Webhook URL must be an absolute http or https URI.", nameof(webhookUrl));
+        }
+
         lock (_lockObj)
         {
             var subscription = new WebhookSubscription
@@ -43,7 +58,7 @@ public class WebhookManager
             };
 
             _subscriptions.Add(subscription);
-            _logger.LogInfo($"Webhook subscription created: {webhookUrl} for {eventType}", "Webhooks");
+            _logger.LogInfo($"Webhook subscription created: {ToLoggableUrl(webhookUrl)} for {eventType}", "Webhooks");
         }
     }
 
@@ -65,7 +80,10 @@ public class WebhookManager
     }
 
     /// <summary>Send webhook event to all subscribers</summary>
-    public async Task SendEventAsync(WebhookEventType eventType, object eventData)
+    /// <param name="eventType">The event type to deliver; only active subscribers of this type are called</param>
+    /// <param name="eventData">The payload serialized into the delivery's "data" field</param>
+    /// <param name="cancellationToken">Cancels in-flight deliveries; cancellation is rethrown and is not counted as a delivery failure</param>
+    public async Task SendEventAsync(WebhookEventType eventType, object eventData, CancellationToken cancellationToken = default)
     {
         List<WebhookSubscription> subscribers;
 
@@ -76,7 +94,7 @@ public class WebhookManager
                 .ToList();
         }
 
-        var tasks = subscribers.Select(sub => SendToWebhookAsync(sub, eventData));
+        var tasks = subscribers.Select(sub => SendToWebhookAsync(sub, eventData, cancellationToken));
         await Task.WhenAll(tasks);
     }
 
@@ -104,60 +122,118 @@ public class WebhookManager
         }
     }
 
-    private async Task SendToWebhookAsync(WebhookSubscription subscription, object eventData)
+    private async Task SendToWebhookAsync(WebhookSubscription subscription, object eventData, CancellationToken cancellationToken)
     {
+        var deliveryId = Guid.NewGuid().ToString();
+        var target = ToLoggableUrl(subscription.Url);
+
         try
         {
             var payload = new
             {
-                id = Guid.NewGuid().ToString(),
+                id = deliveryId,
                 timestamp = DateTime.UtcNow,
                 eventType = subscription.EventType,
                 data = eventData
             };
 
-            var response = await _httpClient.PostAsJsonAsync(subscription.Url, payload,
+            // Serialize once so the signature covers exactly the bytes that are sent
+            var body = JsonSerializer.SerializeToUtf8Bytes(payload,
                 new JsonSerializerOptions { PropertyNameCaseInsensitive = false });
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, subscription.Url)
+            {
+                Content = new ByteArrayContent(body)
+            };
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            request.Headers.Add("X-Coub-Event", subscription.EventType.ToString());
+            request.Headers.Add("X-Coub-Delivery", deliveryId);
+
+            if (!string.IsNullOrEmpty(subscription.Secret))
+            {
+                var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(subscription.Secret), body);
+                request.Headers.Add("X-Coub-Signature", "sha256=" + Convert.ToHexStringLower(signature));
+            }
+
+            using var response = await _httpClient.SendAsync(request, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
-                // Read response body for detailed logging
+                // Log only a short prefix of the response body
                 string responseBody = string.Empty;
                 try
                 {
-                    responseBody = await response.Content.ReadAsStringAsync();
+                    responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
                 }
                 catch (Exception readEx)
                 {
-                    _logger.LogError($"Failed to read webhook response body for {subscription.Url}", readEx, "Webhooks");
+                    _logger.LogError($"Failed to read webhook response body for {target}", readEx, "Webhooks");
+                }
+
+                if (responseBody.Length > MaxLoggedResponseBodyLength)
+                {
+                    responseBody = responseBody[..MaxLoggedResponseBodyLength] + "...";
                 }
 
                 _logger.LogWarning(
-                    $"Webhook delivery failed: {subscription.Url} (HTTP {response.StatusCode}) Body: {responseBody}",
+                    $"Webhook delivery failed: {target} (HTTP {response.StatusCode}) Body: {responseBody}",
                     "Webhooks");
 
-                // Increment failure count
-                subscription.FailureCount++;
-
-                // Disable after too many failures
-                if (subscription.FailureCount >= 10)
-                {
-                    subscription.IsActive = false;
-                    _logger.LogWarning($"Webhook disabled after repeated failures: {subscription.Url}", "Webhooks");
-                }
+                RecordFailure(subscription, target);
             }
             else
             {
-                subscription.FailureCount = 0;
-                subscription.LastSuccessAt = DateTime.UtcNow;
-                _logger.LogDebug($"Webhook delivered successfully: {subscription.Url}", "Webhooks");
+                lock (_lockObj)
+                {
+                    subscription.FailureCount = 0;
+                    subscription.LastSuccessAt = DateTime.UtcNow;
+                }
+
+                _logger.LogDebug($"Webhook delivered successfully: {target}", "Webhooks");
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            _logger.LogError($"Failed to send webhook to {subscription.Url}", ex, "Webhooks");
-            subscription.FailureCount++;
+            _logger.LogError($"Failed to send webhook to {target}", ex, "Webhooks");
+            RecordFailure(subscription, target);
         }
+    }
+
+    private void RecordFailure(WebhookSubscription subscription, string target)
+    {
+        bool disabled = false;
+
+        lock (_lockObj)
+        {
+            subscription.FailureCount++;
+
+            if (subscription.FailureCount >= MaxConsecutiveFailures && subscription.IsActive)
+            {
+                subscription.IsActive = false;
+                disabled = true;
+            }
+        }
+
+        if (disabled)
+        {
+            _logger.LogWarning($"Webhook disabled after repeated failures: {target}", "Webhooks");
+        }
+    }
+
+    /// <summary>Returns the scheme, host, port and path of a URL, without user info, query string or fragment</summary>
+    private static string ToLoggableUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return "<invalid URL>";
+        }
+
+        var port = uri.IsDefaultPort ? string.Empty : ":" + uri.Port;
+        return $"{uri.Scheme}://{uri.Host}{port}{uri.AbsolutePath}";
     }
 }
 

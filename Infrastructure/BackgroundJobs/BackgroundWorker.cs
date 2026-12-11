@@ -9,61 +9,122 @@ namespace CoubDownloader.Infrastructure.BackgroundJobs;
 /// <summary>Base class for background job workers</summary>
 public abstract class BackgroundWorker
 {
+    // Guards _isRunning, _cancellationTokenSource and _workerTask. Never held while
+    // calling ExecuteAsync-side code except for CancellationTokenSource.Cancel, which
+    // may run continuations of the worker inline.
+    private readonly object _gate = new();
     private CancellationTokenSource? _cancellationTokenSource;
     private Task? _workerTask;
-    protected bool IsRunning { get; private set; }
+    private bool _isRunning;
 
-    /// <summary>Start the background worker</summary>
-    public void Start()
+    /// <summary>True from Start until ExecuteAsync returns, throws or is cancelled to completion</summary>
+    protected bool IsRunning
     {
-        if (IsRunning)
+        get
         {
-            return;
+            lock (_gate)
+            {
+                return _isRunning;
+            }
         }
-
-        _cancellationTokenSource = new CancellationTokenSource();
-        IsRunning = true;
-
-        _workerTask = Task.Run(async () =>
-        {
-            try
-            {
-                await ExecuteAsync(_cancellationTokenSource.Token);
-            }
-            finally
-            {
-                IsRunning = false;
-            }
-        });
     }
 
-    /// <summary>Stop the background worker gracefully</summary>
+    /// <summary>Start the background worker; a no-op while it is already running</summary>
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_isRunning)
+            {
+                return;
+            }
+
+            ReleaseCancellationSourceLocked();
+
+            var cancellationTokenSource = new CancellationTokenSource();
+            _cancellationTokenSource = cancellationTokenSource;
+            _isRunning = true;
+            _workerTask = Task.Run(() => RunAsync(cancellationTokenSource.Token));
+        }
+    }
+
+    /// <summary>Stop the background worker gracefully and wait for ExecuteAsync to return</summary>
+    /// <remarks>Does not throw when ExecuteAsync faulted; the failure is reported through <see cref="OnExecuteFailed"/>.</remarks>
     public async Task StopAsync()
     {
-        if (!IsRunning)
+        Task? workerTask;
+
+        lock (_gate)
         {
-            return;
+            if (!_isRunning)
+            {
+                ReleaseCancellationSourceLocked();
+                return;
+            }
+
+            // Cancel under the lock so the source cannot be disposed concurrently
+            // (disposal only happens when _isRunning is false).
+            _cancellationTokenSource?.Cancel();
+            workerTask = _workerTask;
         }
 
-        _cancellationTokenSource?.Cancel();
-
-        if (_workerTask is not null)
+        if (workerTask is not null)
         {
-            try
-            {
-                await _workerTask.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected
-            }
+            await workerTask.ConfigureAwait(false);
         }
 
-        IsRunning = false;
+        lock (_gate)
+        {
+            ReleaseCancellationSourceLocked();
+        }
     }
 
     /// <summary>Execute the background work</summary>
     protected abstract Task ExecuteAsync(CancellationToken cancellationToken);
+
+    /// <summary>Called when ExecuteAsync throws anything other than its own cancellation</summary>
+    /// <param name="exception">The exception that ended ExecuteAsync; the worker is no longer running when this is called</param>
+    /// <remarks>Runs on a thread-pool thread. Exceptions thrown here fault the worker task and surface from <see cref="StopAsync"/>.</remarks>
+    protected virtual void OnExecuteFailed(Exception exception)
+    {
+        // Override to report worker failures
+    }
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ExecuteAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected on StopAsync
+        }
+        catch (Exception ex)
+        {
+            OnExecuteFailed(ex);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _isRunning = false;
+            }
+        }
+    }
+
+    // Must be called under _gate. Disposes the source only when no run is active,
+    // so no Cancel can be in flight on it.
+    private void ReleaseCancellationSourceLocked()
+    {
+        if (_isRunning)
+        {
+            return;
+        }
+
+        _cancellationTokenSource?.Dispose();
+        _cancellationTokenSource = null;
+    }
 }
 
 /// <summary>Periodic background worker that executes at regular intervals</summary>
